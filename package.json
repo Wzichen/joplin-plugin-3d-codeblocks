@@ -1,0 +1,47 @@
+{
+  "name": "joplin-plugin-3d-codeblocks",
+  "version": "1.0.0",
+  "description": "View and embed GLB, glTF and STL 3D models inside Joplin notes with three.js.",
+  "license": "MIT",
+  "author": "Wzichen",
+  "homepage": "https://github.com/Wzichen/joplin-plugin-3d-codeblocks",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wzichen/joplin-plugin-3d-codeblocks.git"
+  },
+  "files": [
+    "publish"
+  ],
+  "keywords": [
+    "joplin-plugin",
+    "3d",
+    "three.js",
+    "glb",
+    "gltf",
+    "stl"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dist": "node scripts/build.mjs",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "fixtures": "node scripts/generate-fixtures.mjs",
+    "e2e": "node scripts/e2e.mjs",
+    "check": "npm run typecheck && npm run test && npm run build && npm run e2e"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "14.1.2",
+    "@types/node": "24.10.1",
+    "@types/pngjs": "6.0.5",
+    "@types/three": "0.188.0",
+    "esbuild": "0.28.2",
+    "markdown-it": "14.1.1",
+    "playwright-core": "1.66.1",
+    "pngjs": "7.0.0",
+    "tar": "8.2.3",
+    "three": "0.188.0",
+    "typescript": "5.9.3",
+    "vitest": "4.0.16"
+  }
+}

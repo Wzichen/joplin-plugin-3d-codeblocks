@@ -1,0 +1,30 @@
+{
+  "manifest_version": 1,
+  "id": "io.github.three-d-codeblocks.joplin",
+  "app_min_version": "3.0",
+  "version": "1.0.0",
+  "name": "3D Codeblocks",
+  "description": "View GLB, glTF and STL models inside Joplin notes with three.js. Orbit, zoom, pan, play animations and embed models with a code block.",
+  "author": "Wzichen",
+  "platforms": [
+    "desktop"
+  ],
+  "homepage_url": "https://github.com/Wzichen/joplin-plugin-3d-codeblocks",
+  "repository_url": "https://github.com/Wzichen/joplin-plugin-3d-codeblocks",
+  "keywords": [
+    "3d",
+    "three.js",
+    "glb",
+    "gltf",
+    "stl",
+    "model",
+    "viewer"
+  ],
+  "categories": [
+    "viewer",
+    "productivity"
+  ],
+  "screenshots": [],
+  "icons": {},
+  "promo_tile": {}
+}
