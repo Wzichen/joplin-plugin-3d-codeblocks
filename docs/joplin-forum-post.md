@@ -59,6 +59,6 @@ Manual install: download `io.github.three-d-codeblocks.joplin.jpl` from the GitH
 
 ## Feedback
 
-This is my first public Joplin plugin (v1.0.0), so bug reports and feature suggestions are very welcome — please open an issue on GitHub or reply here. If it helps your workflow, a star on GitHub is appreciated too. Thanks!
+This is the first public release (v1.0.0), so bug reports and feature suggestions are very welcome — please open an issue on GitHub or reply here. If it helps your workflow, a star on GitHub is appreciated too. Thanks!
 
 — Wzichen
