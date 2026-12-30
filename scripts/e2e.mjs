@@ -46,6 +46,9 @@ window.__TDC_E2E__ = true;
     if (ext === 'glb') return 'model/gltf-binary';
     if (ext === 'gltf') return 'model/gltf+json';
     if (ext === 'stl') return 'model/stl';
+    if (ext === 'obj' || ext === 'mtl') return 'text/plain';
+    if (ext === 'ply') return 'application/octet-stream';
+    if (ext === '3mf') return 'model/3mf';
     if (ext === 'bin') return 'application/octet-stream';
     if (ext === 'png') return 'image/png';
     return 'application/octet-stream';
@@ -99,6 +102,15 @@ window.__TDC_E2E__ = true;
           resources.push({ uri, ok: true, base64: toBase64(bytes), name: uri.split('/').pop(), mime: mimeFor(uri), size: bytes.length });
         }
         return { ok: true, data: { resources }, warnings: [] };
+      }
+      if (message.type === 'tdc:exportModel') {
+        const relative = String(message.src || '').replace(/^fixtures\\//, '');
+        const bytes = await load(relative);
+        if (!bytes) return { ok: false, code: 'RESOURCE_NOT_FOUND', error: 'No Joplin attachment matches "' + message.src + '".' };
+        const name = relative.split('/').pop();
+        window.__TDC_EXPORT_REQUESTS__ = window.__TDC_EXPORT_REQUESTS__ || [];
+        window.__TDC_EXPORT_REQUESTS__.push({ src: message.src, bytes: Array.from(bytes) });
+        return { ok: true, data: { id: 'mock-id', name, path: 'C:\\\\Downloads\\\\' + name, size: bytes.length } };
       }
       return { ok: false, error: 'Unknown request' };
     },
@@ -253,8 +265,46 @@ const evictionMarkdown = [
   ]),
 ].join('\n');
 
+const formatsMarkdown = [
+  '# v1.1 formats',
+  'OBJ + MTL, ASCII PLY, binary PLY, PLY point cloud and 3MF.',
+  '',
+  '```3d',
+  'file: fixtures/painted.obj',
+  'title: Textured OBJ',
+  'height: 280',
+  '```',
+  '',
+  '```3d',
+  'file: fixtures/colored.ply',
+  'title: ASCII PLY',
+  'height: 280',
+  '```',
+  '',
+  '```3d',
+  'file: fixtures/binary.ply',
+  'title: Binary PLY',
+  'height: 280',
+  '```',
+  '',
+  '```3d',
+  'file: fixtures/cloud.ply',
+  'title: PLY Point Cloud',
+  'height: 280',
+  '```',
+  '',
+  '```3d',
+  'file: fixtures/pyramid.3mf',
+  'title: 3MF Print Model',
+  'height: 280',
+  '```',
+].join('\n');
+
 const pages = {
   '/functional': pageHtml(functionalMarkdown, { ...baseSettings, maxLiveViews: 6 }),
+  '/formats': `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/dist/threeDViewer.css">
+    <style>body { margin:0; background:#f3f5f9; color:#1c2430; font-family:sans-serif; } #rendered-md { display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap:0 12px; align-items:start; max-width:1320px; margin:0 auto; padding:16px; } #rendered-md h1, #rendered-md p { grid-column:1 / -1; }</style>
+  </head><body><div id="rendered-md">${renderMarkdown(formatsMarkdown, { ...baseSettings, maxLiveViews: 12 })}</div>${mockBridge}<script src="/dist/threeDViewer.js"></script></body></html>`,
   '/demo': pageHtml(demoMarkdown, { ...baseSettings, maxLiveViews: 6 }, 'demo'),
   '/dark': `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/dist/threeDViewer.css">
     <style>html, body { margin:0; background:#1d1f24; color:#e2e8f0; } .wrap { max-width: 760px; margin: 24px auto; padding: 0 16px; }</style>
@@ -511,6 +561,47 @@ try {
   assert.equal(await page.locator('.tdc-block[data-tdc-block="true"]').nth(0).locator('.tdc-badge--format').innerText(), 'GLB');
   assert.ok((await page.locator('.tdc-block[data-tdc-block="true"]').nth(0).locator('.tdc-badge--meta').innerText()).includes('triangles'));
 
+  // ------------------------------------------------------------------ v1.1 formats + export
+  const formatsPage = await browserContext.newPage();
+  formatsPage.on('pageerror', (error) => pageErrors.push(error.message));
+  formatsPage.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text());
+  });
+  await formatsPage.setViewportSize({ width: 1400, height: 1000 });
+  await formatsPage.goto(`${baseUrl}/formats`, { waitUntil: 'load' });
+  await formatsPage.waitForFunction(
+    () => document.querySelectorAll('.tdc-viewer[data-state="ready"]').length === 5,
+    null,
+    { timeout: 90000 },
+  );
+  await formatsPage.waitForTimeout(500);
+  const formatDetails = await formatsPage.evaluate(() => Array.from(document.querySelectorAll('.tdc-block[data-tdc-block]')).map((block) => ({
+    title: block.querySelector('.tdc-title')?.textContent,
+    badge: block.querySelector('.tdc-badge--format')?.textContent,
+    meta: block.querySelector('.tdc-badge--meta')?.textContent,
+    state: block.querySelector('.tdc-viewer')?.getAttribute('data-state'),
+    hasCanvas: !!block.querySelector('canvas.tdc-canvas'),
+  })));
+  assert.deepEqual(formatDetails.map((f) => f.badge).sort(), ['3MF', 'OBJ', 'PLY', 'PLY', 'PLY']);
+  for (const detail of formatDetails) {
+    assert.equal(detail.state, 'ready');
+    assert.equal(detail.hasCanvas, true);
+  }
+  assert.ok(formatDetails.find((f) => f.title === 'PLY Point Cloud')?.meta.includes('64 points'));
+  await formatsPage.screenshot({ path: path.join(artifactsDir, 'v11-formats.png'), fullPage: true });
+
+  // Verify the viewer's "Download original model file" button delegates to the
+  // plugin main process with the right resource reference (no blob: navigation).
+  await formatsPage.locator('.tdc-block[data-tdc-block]').nth(0).locator('[data-tdc-action="download"]').click();
+  await formatsPage.waitForFunction(() => (window.__TDC_EXPORT_REQUESTS__ || []).length === 1, null, { timeout: 20000 });
+  const exportRequest = await formatsPage.evaluate(() => window.__TDC_EXPORT_REQUESTS__[0]);
+  assert.equal(exportRequest.src, 'fixtures/painted.obj');
+  const originalObj = await fs.readFile(path.join(fixturesDir, 'painted.obj'), 'utf8');
+  assert.equal(Buffer.from(exportRequest.bytes).toString('utf8'), originalObj, 'export must request the exact original attachment');
+  assert.equal((await formatsPage.locator('.tdc-notices').allInnerTexts()).filter(Boolean).length, 0);
+  assert.equal(await formatsPage.locator('.tdc-block[data-tdc-block]').nth(1).locator('[data-tdc-action="download"]').isVisible(), true);
+  await formatsPage.close();
+
   // --------------------------------------------------------------- dark theme
   const darkPage = await browserContext.newPage();
   darkPage.on('pageerror', (error) => pageErrors.push(error.message));
@@ -581,7 +672,8 @@ try {
 
   console.log('E2E passed:');
   console.log(`  functional screenshot: ${path.relative(root, functionalScreenshot)}`);
-  console.log('  formats: GLB, glTF (external .bin + texture), inline glTF, ASCII STL, binary STL');
+  console.log('  formats: GLB, glTF (external .bin + texture), inline glTF, ASCII/binary STL, OBJ+MTL, ASCII/binary PLY, PLY point cloud, 3MF');
+  console.log('  export: viewer download button delegates to main process with exact resource bytes');
   console.log('  interactions: orbit, zoom, fit, wireframe, grid, auto-rotate, play/pause, expand/Escape');
   console.log('  errors/warnings: invalid config, missing attachment, missing external files, unknown key');
   console.log('  lifecycle: live-view eviction and manual reload');

@@ -6,6 +6,7 @@ import { formatBytes } from '../shared/html';
 import { ICONS } from './icons';
 import {
   collectExternalUris,
+  collectMtlTextureUris,
   disposeObject3D,
   friendlyLoadError,
   parseInlineGltf,
@@ -16,6 +17,15 @@ import {
   type ParsedModel,
 } from './modelLoaders';
 import { getViewerTheme, type ViewerTheme } from './theme';
+
+interface ExternalResponseItem {
+  uri: string;
+  ok: boolean;
+  base64?: string;
+  mime?: string;
+  name?: string;
+  error?: string;
+}
 
 declare global {
   interface Window {
@@ -67,6 +77,7 @@ interface DebugInfo {
   fileName: string;
   meshCount: number;
   triangleCount: number;
+  pointCount: number;
   camera: [number, number, number] | null;
   target: [number, number, number] | null;
   distance: number | null;
@@ -251,9 +262,11 @@ export class ViewerController {
       grid: this.makeButton(toolbar, 'grid', ICONS.grid, 'Toggle ground grid', () => this.setGrid(!(this.grid?.visible ?? false))),
       rotate: this.makeButton(toolbar, 'rotate', ICONS.rotate, 'Toggle auto-rotate', () => this.setAutoRotate(!(this.controls?.autoRotate ?? false))),
       play: this.makeButton(toolbar, 'play', ICONS.play, 'Play animation', () => this.togglePlay()),
+      download: this.makeButton(toolbar, 'download', ICONS.download, 'Download original model file', () => this.downloadOriginal()),
       expand: this.makeButton(toolbar, 'expand', ICONS.expand, 'Expand viewer', () => this.toggleExpand()),
     };
     this.buttons.play.hidden = true;
+    this.buttons.download.hidden = this.config.kind !== 'file';
     topbar.append(heading, toolbar);
 
     this.loadingEl = el('div', 'tdc-loading');
@@ -352,6 +365,7 @@ export class ViewerController {
       fileName: this.fileName,
       meshCount: this.parsed?.meshCount ?? 0,
       triangleCount: this.parsed?.triangleCount ?? 0,
+      pointCount: this.parsed?.pointCount ?? 0,
       camera: cameraPos ? [cameraPos.x, cameraPos.y, cameraPos.z] : null,
       target: target ? [target.x, target.y, target.z] : null,
       distance: cameraPos && target ? cameraPos.distanceTo(target) : null,
@@ -418,6 +432,7 @@ export class ViewerController {
       this.buttons[key].disabled = !ready;
     }
     this.buttons.play.disabled = !ready;
+    this.buttons.download.disabled = this.config.kind !== 'file';
     this.buttons.expand.disabled = false;
     this.buttons.wireframe.setAttribute('aria-pressed', String(this.wireframe));
     this.buttons.grid.setAttribute('aria-pressed', String(this.grid?.visible ?? this.config.grid));
@@ -590,15 +605,18 @@ export class ViewerController {
       this.showLoading('Preparing model…');
     }
 
-    const uris = inline ? collectExternalUris(kind, inlineText) : collectExternalUris(kind, kind === 'glb' || kind === 'stl' ? file!.buffer : new TextDecoder('utf-8').decode(file!.buffer));
     const external: ExternalResourceData[] = [];
     const warnings: string[] = [];
-
-    if (uris.length > 0) {
+    const requested = new Set<string>();
+    const loadBatch = async (batch: string[]): Promise<ExternalResponseItem[]> => {
+      const fresh = batch.filter((uri) => !requested.has(uri));
+      for (const uri of fresh) requested.add(uri);
+      if (fresh.length === 0) return [];
       this.showLoading('Loading external resources…');
-      const response = await this.requestResources(uris);
+      const response = await this.requestResources(fresh);
       if (token !== this.loadToken) throw new Error('Cancelled');
-      for (const item of response.resources ?? []) {
+      const items = response.resources ?? [];
+      for (const item of items) {
         if (!item.ok) {
           warnings.push(item.error || `Missing external resource "${item.uri}".`);
           continue;
@@ -618,6 +636,28 @@ export class ViewerController {
           warnings.push(`The external resource "${item.uri}" could not be decoded.`);
         }
       }
+      return items;
+    };
+
+    const primaryData: string | ArrayBuffer = inline
+      ? inlineText
+      : (kind === 'gltf' || kind === 'obj'
+        ? new TextDecoder('utf-8').decode(file!.buffer)
+        : file!.buffer);
+    let items = await loadBatch(collectExternalUris(kind, primaryData));
+
+    // OBJ references an .mtl file, which in turn references texture images.
+    if (kind === 'obj' && items.length > 0) {
+      const textureUris: string[] = [];
+      for (const item of items) {
+        if (item.ok && item.base64 && /\.mtl$/i.test(item.uri.split(/[?#]/)[0])) {
+          const mtlText = new TextDecoder('utf-8').decode(base64ToArrayBuffer(item.base64));
+          for (const uri of collectMtlTextureUris(mtlText)) {
+            if (!requested.has(uri)) textureUris.push(uri);
+          }
+        }
+      }
+      if (textureUris.length > 0) items = items.concat(await loadBatch(textureUris));
     }
 
     if (token !== this.loadToken) throw new Error('Cancelled');
@@ -860,6 +900,29 @@ export class ViewerController {
     }
     this.syncButtons();
     this.requestFrame();
+  }
+
+  private async downloadOriginal(): Promise<void> {
+    const api = getWebviewApi();
+    if (!api || this.config.kind !== 'file' || !this.config.src) return;
+    this.buttons.download.disabled = true;
+    try {
+      // Save through the plugin's main process: `blob:` links in the isolated
+      // joplin-content:// iframe are treated as external protocols by Windows.
+      const response = await api.postMessage(CONTENT_SCRIPT_ID, {
+        type: 'tdc:exportModel',
+        src: this.config.src,
+      });
+      if (response?.code === 'CANCELLED') return;
+      if (!response?.ok) {
+        throw new Error(response?.error || 'The original model file could not be saved.');
+      }
+    } catch (error) {
+      this.runtimeWarnings.push(`Could not save the original file: ${friendlyLoadError(error)}`);
+      this.renderNotices();
+    } finally {
+      this.syncButtons();
+    }
   }
 
   private applyView(spec: ViewSpec): void {
@@ -1125,10 +1188,14 @@ export class ViewerController {
   private updateBadges(): void {
     if (!this.parsed) return;
     const kind = this.parsed.kind;
-    this.formatBadge.textContent = kind === 'glb' ? 'GLB' : kind === 'stl' ? 'STL' : 'GLTF';
+    this.formatBadge.textContent = kind === 'gltf-inline' ? 'GLTF' : kind.toUpperCase();
     const pieces: string[] = [];
     if (this.fileSize !== null) pieces.push(formatBytes(this.fileSize));
-    pieces.push(`${this.parsed.triangleCount.toLocaleString('en-US')} triangles`);
+    if (this.parsed.triangleCount > 0) {
+      pieces.push(`${this.parsed.triangleCount.toLocaleString('en-US')} triangles`);
+    } else {
+      pieces.push(`${this.parsed.pointCount.toLocaleString('en-US')} points`);
+    }
     this.metaBadge.textContent = pieces.join(' · ');
     this.metaBadge.hidden = false;
     if (!this.config.title) {

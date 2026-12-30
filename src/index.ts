@@ -1,6 +1,7 @@
 import joplin, { ContentScriptType, SettingItemType } from 'api';
-import { registerCommands } from './main/commands';
+import { exportResourceToFolder, registerCommands } from './main/commands';
 import { ResourceService } from './main/resourceLoader';
+import { parseResourceReference } from './shared/uri';
 
 const CONTENT_SCRIPT_ID = 'threeDCodeblock';
 const SETTINGS_SECTION = 'threeDCodeblocks';
@@ -12,7 +13,7 @@ joplin.plugins.register({
     await joplin.settings.registerSection(SETTINGS_SECTION, {
       label: '3D Codeblocks',
       iconName: 'fas fa-cube',
-      description: 'View GLB, glTF and STL models inside notes using three.js.',
+      description: 'View GLB, glTF, STL, OBJ, PLY and 3MF models inside notes using three.js.',
     });
 
     await joplin.settings.registerSettings({
@@ -124,6 +125,18 @@ joplin.plugins.register({
       }
       if (message.type === 'tdc:loadResources') {
         return resourceService.loadResources(Array.isArray(message.uris) ? message.uris : []);
+      }
+      if (message.type === 'tdc:exportModel') {
+        const resourceId = parseResourceReference(String(message.src ?? ''));
+        if (!resourceId) {
+          return { ok: false, code: 'INVALID_SRC', error: 'Provide a Joplin resource ID (:/id) to export.' };
+        }
+        try {
+          return await exportResourceToFolder(joplin, resourceService, resourceId);
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          return { ok: false, code: 'EXPORT_FAILED', error: text };
+        }
       }
       return { ok: false, code: 'BAD_REQUEST', error: `Unknown 3D viewer request "${String(message.type ?? '')}".` };
     });

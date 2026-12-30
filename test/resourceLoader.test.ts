@@ -116,12 +116,12 @@ describe('ResourceService model loading', () => {
 
     const file = Buffer.from('obj');
     const { service } = makeService({
-      resources: [{ id: ID_C, title: 'chair.obj', size: file.length, updated_time: 1 }],
+      resources: [{ id: ID_C, title: 'notes.txt', size: file.length, updated_time: 1 }],
       files: { [ID_C]: file },
     });
     const unsupported = await service.loadModel(`:/${ID_C}`);
     expect(unsupported).toMatchObject({ ok: false, code: 'UNSUPPORTED_FORMAT' });
-    expect(!unsupported.ok && unsupported.error).toContain('.glb, .gltf or .stl');
+    expect(!unsupported.ok && unsupported.error).toContain('.obj, .ply or .3mf');
   });
 
   it('refuses files above the configured limit before reading them', async () => {
@@ -194,6 +194,16 @@ describe('ResourceService model loading', () => {
     const result = await service.loadModel(`:/${ID_E}`);
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.data.base64).toBe(file.toString('base64'));
+  });
+
+  it('resolves display names and exact raw bytes for export', async () => {
+    const file = Buffer.from('original 3d bytes \x00\x01\x02');
+    const { service } = makeService({
+      resources: [{ id: ID_E, title: 'model.obj', size: file.length, updated_time: 1 }],
+      files: { [ID_E]: file },
+    });
+    expect(await service.resourceDisplayName(ID_E)).toBe('model.obj');
+    expect((await service.readResourceBuffer(ID_E)).equals(file)).toBe(true);
   });
 });
 

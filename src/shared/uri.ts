@@ -101,7 +101,7 @@ export function extensionOf(name: string): string {
   return base.slice(index + 1).toLowerCase();
 }
 
-export const SUPPORTED_MODEL_EXTENSIONS = ['glb', 'gltf', 'stl'] as const;
+export const SUPPORTED_MODEL_EXTENSIONS = ['glb', 'gltf', 'stl', 'obj', 'ply', '3mf'] as const;
 
 export function isModelExtension(extension: string): boolean {
   return (SUPPORTED_MODEL_EXTENSIONS as readonly string[]).includes(extension.toLowerCase());
@@ -117,6 +117,10 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   glb: 'model/gltf-binary',
   gltf: 'model/gltf+json',
   stl: 'model/stl',
+  obj: 'text/plain',
+  mtl: 'text/plain',
+  ply: 'application/octet-stream',
+  '3mf': 'model/3mf',
   bin: 'application/octet-stream',
   png: 'image/png',
   jpg: 'image/jpeg',

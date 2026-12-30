@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { JoplinApi, ResourceEntity } from '../api';
 import { buildInsertBlock, defaultTitleForResource } from '../shared/blockConfig';
 import { escapeAttr, escapeHtml, formatBytes } from '../shared/html';
@@ -7,6 +8,7 @@ import {
   basename,
   extensionOf,
   isModelExtension,
+  parseResourceReference,
   titleWithoutExtension,
 } from '../shared/uri';
 import { prepareGltfImport } from './importModel';
@@ -14,6 +16,87 @@ import { ResourceService } from './resourceLoader';
 
 const INSERT_DIALOG_ID = 'tdc-insert-dialog';
 let insertDialogHandle: string | null = null;
+const EXPORT_DIALOG_ID = 'tdc-export-dialog';
+let exportDialogHandle: string | null = null;
+
+function sanitizeFileName(name: string, fallback: string): string {
+  const cleaned = basename(name)
+    .replace(/[<>:"|?*\x00-\x1f]/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .trim();
+  return cleaned.slice(0, 180) || fallback;
+}
+
+async function uniqueOutputPath(directory: string, fileName: string): Promise<string> {
+  const extIndex = fileName.lastIndexOf('.');
+  const stem = extIndex > 0 ? fileName.slice(0, extIndex) : fileName;
+  const ext = extIndex > 0 ? fileName.slice(extIndex) : '';
+  for (let index = 0; index < 100; index += 1) {
+    const candidate = path.join(directory, index === 0 ? fileName : `${stem} (${index})${ext}`);
+    try {
+      await fs.access(candidate);
+    } catch {
+      return candidate;
+    }
+  }
+  throw new Error('Could not find an unused filename in the selected folder.');
+}
+
+function exportDialogHtml(resources: ResourceEntity[]): string {
+  const options = resources.map((resource) => {
+    const title = String(resource.title ?? 'Untitled');
+    const extension = (extensionOf(title) || String(resource.file_extension ?? '')).toUpperCase();
+    const size = typeof resource.size === 'number' ? ` — ${formatBytes(resource.size)}` : '';
+    return `<option value="${escapeAttr(resource.id)}">${escapeHtml(`${title}${extension ? ` (${extension})` : ''}${size}`)}</option>`;
+  }).join('');
+
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0;
+      padding: 16px 18px 6px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      color: var(--joplin-color, #202124);
+      background: var(--joplin-background-color, transparent);
+    }
+    h2 { margin: 0 0 4px; font-size: 18px; font-weight: 650; }
+    p.help { margin: 0 0 14px; opacity: .72; font-size: 12.5px; }
+    label { display: block; margin: 0 0 11px; font-weight: 600; }
+    select, input[type="text"] {
+      box-sizing: border-box;
+      display: block;
+      width: 100%;
+      margin-top: 5px;
+      padding: 7px 9px;
+      border: 1px solid rgba(127,127,127,.42);
+      border-radius: 6px;
+      font: inherit;
+      color: inherit;
+      background: var(--joplin-background-color2, rgba(127,127,127,.08));
+    }
+    input[type="text"] { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  </style>
+</head>
+<body>
+  <form name="exportModel">
+    <h2>Export original model file</h2>
+    <p class="help">Saves the untouched Joplin attachment (exact bytes) to a folder on your computer.</p>
+    <label>Model attachment
+      <select name="resource" required>${options}</select>
+    </label>
+    <label>Or paste a resource ID (optional, overrides the selection)
+      <input name="resourceId" type="text" maxlength="64" placeholder=":/0123456789abcdef0123456789abcdef">
+    </label>
+  </form>
+</body>
+</html>`;
+}
 
 function dialogHtml(resources: ResourceEntity[], defaults: { height: number; view: string }): string {
   const options = resources.map((resource) => {
@@ -181,14 +264,14 @@ async function importFileCommand(api: JoplinApi, service: ResourceService): Prom
     const selected = await api.views.dialogs.showOpenDialog({
       title: 'Import a 3D model',
       properties: ['openFile'],
-      filters: [{ name: '3D models (GLB, glTF, STL)', extensions: ['glb', 'gltf', 'stl'] }],
+      filters: [{ name: '3D models (GLB, glTF, STL, OBJ, PLY, 3MF)', extensions: ['glb', 'gltf', 'stl', 'obj', 'ply', '3mf'] }],
     });
     if (!selected || selected.length === 0) return;
     const filePath = selected[0];
     const uploadTitle = basename(filePath);
     const extension = extensionOf(uploadTitle);
     if (!isModelExtension(extension)) {
-      await api.views.dialogs.showMessageBox('Only .glb, .gltf and .stl files can be imported.');
+      await api.views.dialogs.showMessageBox('Only .glb, .gltf, .stl, .obj, .ply and .3mf files can be imported.');
       return;
     }
 
@@ -242,6 +325,80 @@ async function importFileCommand(api: JoplinApi, service: ResourceService): Prom
   }
 }
 
+export interface ExportResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  data?: { name: string; path: string; size: number };
+}
+
+/**
+ * Writes the exact Joplin attachment bytes to a folder chosen by the user.
+ * Shared by the palette command and the viewer's download button — saving via
+ * the plugin's Node context avoids Electron/Windows treating `blob:` links as
+ * external protocols inside the isolated note-viewer iframe.
+ */
+export async function exportResourceToFolder(
+  api: JoplinApi,
+  service: ResourceService,
+  resourceId: string,
+): Promise<ExportResult> {
+  const folders = await api.views.dialogs.showOpenDialog({
+    title: 'Choose where to save the original model file',
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (!folders || folders.length === 0) {
+    return { ok: false, code: 'CANCELLED', error: 'No folder was selected.' };
+  }
+
+  const name = sanitizeFileName(await service.resourceDisplayName(resourceId), `${resourceId}.bin`);
+  const targetPath = await uniqueOutputPath(folders[0], name);
+  const bytes = await service.readResourceBuffer(resourceId);
+  await fs.writeFile(targetPath, bytes);
+  await api.views.dialogs.showToast({
+    message: `Exported original model to ${targetPath}`,
+    type: 'success',
+    duration: 6000,
+  });
+  return { ok: true, data: { name, path: targetPath, size: bytes.length } };
+}
+
+async function exportFileCommand(api: JoplinApi, service: ResourceService): Promise<void> {
+  try {
+    const resources = await service.listModelResources();
+    if (resources.length === 0) {
+      await api.views.dialogs.showMessageBox('No 3D model attachments were found in Joplin.');
+      return;
+    }
+
+    if (!exportDialogHandle) {
+      exportDialogHandle = await api.views.dialogs.create(EXPORT_DIALOG_ID);
+    }
+    await api.views.dialogs.setHtml(exportDialogHandle, exportDialogHtml(resources));
+    await api.views.dialogs.setButtons(exportDialogHandle, [
+      { id: 'ok', title: 'Choose folder…' },
+      { id: 'cancel', title: 'Cancel' },
+    ]);
+    await api.views.dialogs.setFitToContent(exportDialogHandle, true);
+
+    const result = await api.views.dialogs.open(exportDialogHandle);
+    if (result.id !== 'ok') return;
+    const form = extractDialogFields(result.formData);
+    const pasted = String(form.resourceId ?? '').trim();
+    const resourceId = (pasted ? parseResourceReference(pasted) : null) ?? String(form.resource ?? '');
+    if (!resourceId) return;
+
+    const exportResult = await exportResourceToFolder(api, service, resourceId);
+    if (!exportResult.ok && exportResult.code !== 'CANCELLED' && exportResult.error) {
+      await api.views.dialogs.showToast({ message: `Could not export the model: ${exportResult.error}`, type: 'error', duration: 7000 });
+    }
+  } catch (error) {
+    console.error('[3D Codeblocks] Export command failed:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    await api.views.dialogs.showToast({ message: `Could not export the model: ${message}`, type: 'error', duration: 7000 });
+  }
+}
+
 export async function registerCommands(api: JoplinApi, service: ResourceService): Promise<void> {
   await api.commands.register({
     name: 'threeDCodeblocks.insertBlock',
@@ -255,6 +412,13 @@ export async function registerCommands(api: JoplinApi, service: ResourceService)
     label: '3D Codeblocks: Import model file…',
     iconName: 'fas fa-file-import',
     execute: async () => importFileCommand(api, service),
+  });
+
+  await api.commands.register({
+    name: 'threeDCodeblocks.exportFile',
+    label: '3D Codeblocks: Export model file…',
+    iconName: 'fas fa-file-export',
+    execute: async () => exportFileCommand(api, service),
   });
 }
 

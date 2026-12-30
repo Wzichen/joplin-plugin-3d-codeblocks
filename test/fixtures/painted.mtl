@@ -1,0 +1,7 @@
+# 3D Codeblocks MTL fixture
+newmtl Painted
+Ka 0.2 0.2 0.2
+Kd 1.0 1.0 1.0
+Ks 0.3 0.3 0.3
+Ns 40.0
+map_Kd checker.png

@@ -44,6 +44,8 @@ function makeCommandApi(overrides: Record<string, any> = {}) {
     ]),
     getSettings: vi.fn(async () => ({ allowRemote: false, maxModelSizeMb: 80 })),
     invalidateResourceIndex: vi.fn(),
+    resourceDisplayName: vi.fn(async (id: string) => `${id}.glb`),
+    readResourceBuffer: vi.fn(async () => Buffer.from('original glb bytes')),
   };
   return { api: api as unknown as JoplinApi, raw: api, service: service as unknown as ResourceService, commands };
 }
@@ -143,6 +145,48 @@ describe('plugin commands', () => {
       expect((raw.commands.execute.mock.calls[0] as unknown as string[])[1]).toContain('file: :/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exports the original model bytes to a chosen folder', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tdc-export-'));
+    try {
+      const { api, raw, service, commands } = makeCommandApi();
+      raw.views.dialogs.open = vi.fn(async () => ({
+        id: 'ok',
+        formData: { exportModel: { resourceId: ':/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } },
+      }));
+      raw.views.dialogs.showOpenDialog = vi.fn(async () => [dir]) as any;
+      await registerCommands(api, service);
+      await commands.get('threeDCodeblocks.exportFile')!();
+
+      expect(service.readResourceBuffer).toHaveBeenCalledWith('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      const written = await fs.readFile(path.join(dir, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.glb'), 'utf8');
+      expect(written).toBe('original glb bytes');
+      expect(raw.views.dialogs.showToast).toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }));
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not overwrite an existing exported file', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tdc-export-'));
+    const existing = path.join(dir, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.glb');
+    await fs.writeFile(existing, 'previous export');
+    try {
+      const { api, raw, service, commands } = makeCommandApi();
+      raw.views.dialogs.open = vi.fn(async () => ({
+        id: 'ok',
+        formData: { exportModel: { resource: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } },
+      }));
+      raw.views.dialogs.showOpenDialog = vi.fn(async () => [dir]) as any;
+      await registerCommands(api, service);
+      await commands.get('threeDCodeblocks.exportFile')!();
+
+      expect(await fs.readFile(existing, 'utf8')).toBe('previous export');
+      expect(await fs.readFile(path.join(dir, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (1).glb'), 'utf8')).toBe('original glb bytes');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
     }
   });
 });

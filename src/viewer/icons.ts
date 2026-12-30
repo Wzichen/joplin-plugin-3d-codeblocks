@@ -11,4 +11,5 @@ export const ICONS = {
   collapse: svg('<path d="M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5"/>'),
   warning: svg('<path d="M12 3.5 22 20H2L12 3.5Z"/><path d="M12 9v5M12 17.2v.2"/>'),
   reload: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>'),
+  download: svg('<path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>'),
 };

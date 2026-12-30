@@ -107,6 +107,8 @@ function extensionFromContentType(contentType: string): string {
   if (normalized === 'model/gltf-binary') return 'glb';
   if (normalized === 'model/gltf+json' || normalized === 'application/json') return 'gltf';
   if (normalized === 'model/stl') return 'stl';
+  if (normalized === 'model/3mf') return '3mf';
+  if (normalized.includes('ply')) return 'ply';
   return '';
 }
 
@@ -196,6 +198,20 @@ export class ResourceService {
     } catch (error) {
       return toFailure(error);
     }
+  }
+
+  /** Read raw bytes of any Joplin resource (used when exporting the original file). */
+  public async readResourceBuffer(resourceId: string): Promise<Buffer> {
+    return this.readResourceBufferInternal(resourceId);
+  }
+
+  /** Resolve the display filename of a resource without reading its bytes. */
+  public async resourceDisplayName(resourceId: string): Promise<string> {
+    const meta = await this.api.data.get(['resources', resourceId], { fields: RESOURCE_FIELDS });
+    if (!meta || !meta.id) throw new Error(`No such resource: ${resourceId}`);
+    const title = String(meta.title ?? '');
+    const extension = extensionOf(title) || String(meta.file_extension ?? '').toLowerCase();
+    return extensionOf(title) ? title : (extension ? `${title || resourceId}.${extension}` : (title || resourceId));
   }
 
   public async loadResources(uris: string[]): Promise<LoadResourcesResult> {
@@ -381,7 +397,7 @@ export class ResourceService {
     if (requireModel && !isModelExtension(extension)) {
       throw new ModelLoadError(
         'UNSUPPORTED_FORMAT',
-        `"${title || id}" is not a supported model. Use a .glb, .gltf or .stl attachment.`,
+        `"${title || id}" is not a supported model. Use a .glb, .gltf, .stl, .obj, .ply or .3mf attachment.`,
       );
     }
     const name = extensionOf(title) ? title : (extension ? `${title || id}.${extension}` : (title || id));
@@ -399,7 +415,7 @@ export class ResourceService {
 
     let buffer: Buffer;
     try {
-      buffer = await this.readResourceBuffer(id);
+        buffer = await this.readResourceBufferInternal(id);
     } catch (error) {
       console.error(`[3D Codeblocks] Could not read resource ${id}:`, error);
       throw new ModelLoadError('RESOURCE_READ_FAILED', `The attachment "${title || id}" could not be read. It may still be downloading or may be corrupted.`);
@@ -419,7 +435,7 @@ export class ResourceService {
     };
   }
 
-  private async readResourceBuffer(resourceId: string): Promise<Buffer> {
+  private async readResourceBufferInternal(resourceId: string): Promise<Buffer> {
     if (typeof this.api.data.resourcePath === 'function') {
       try {
         const filePath = await this.api.data.resourcePath(resourceId);

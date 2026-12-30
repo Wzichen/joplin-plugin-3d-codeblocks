@@ -1,10 +1,14 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
+import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { basename } from '../shared/uri';
 
-export type ModelKind = 'glb' | 'gltf' | 'gltf-inline' | 'stl';
+export type ModelKind = 'glb' | 'gltf' | 'gltf-inline' | 'stl' | 'obj' | 'ply' | '3mf';
 
 export interface ExternalResourceData {
   uri: string;
@@ -21,6 +25,7 @@ export interface ParsedModel {
   size: THREE.Vector3;
   radius: number;
   triangleCount: number;
+  pointCount: number;
   meshCount: number;
   warnings: string[];
 }
@@ -75,20 +80,70 @@ export function isLikelyBinaryStl(buffer: ArrayBuffer): boolean {
   return triangles > 0 && 84 + triangles * 50 === buffer.byteLength;
 }
 
+function decodeText(buffer: ArrayBuffer | string): string {
+  if (typeof buffer === 'string') return buffer.replace(/^\uFEFF/, '');
+  return decodeUtf8(buffer).replace(/^\uFEFF/, '');
+}
+
+function isLikelyObj(text: string): boolean {
+  return /^\s*(?:v\s+-?\d|f\s+\d|o\s+\S|g\s+\S|mtllib\s+\S|usemtl\s+\S)/m.test(text);
+}
+
 export function resolveModelKind(extension: string, buffer: ArrayBuffer): ModelKind {
   const ext = extension.toLowerCase();
-  if (ext === 'glb' || ext === 'gltf' || ext === 'stl') return ext;
+  if (ext === 'glb' || ext === 'gltf' || ext === 'stl' || ext === 'obj' || ext === 'ply' || ext === '3mf') return ext;
 
   const view = new DataView(buffer);
   if (buffer.byteLength >= 4 && view.getUint32(0, true) === 0x46546c67) return 'glb';
-  const prefix = decodeUtf8(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 64))).trimStart();
+  if (buffer.byteLength >= 4 && view.getUint32(0, true) === 0x04034b50) return '3mf';
+  const header = decodeUtf8(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 128)));
+  if (/^ply(?:\r?\n|\s)/i.test(header)) return 'ply';
+  const prefix = header.slice(0, 64).trimStart();
   if (prefix.startsWith('{')) return 'gltf';
   if (isLikelyBinaryStl(buffer)) return 'stl';
   if (prefix.toLowerCase().startsWith('solid')) return 'stl';
-  throw new Error('The file type could not be recognised. Supported formats are GLB, glTF JSON and STL.');
+  if (isLikelyObj(decodeText(buffer))) return 'obj';
+  throw new Error('The file type could not be recognised. Supported formats are GLB, glTF, STL, OBJ, PLY and 3MF.');
 }
 
-export function collectExternalUris(kind: ModelKind, data: string | ArrayBuffer): string[] {
+function externalUrisFromObj(text: string): string[] {
+  const uris: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.trim().match(/^mtllib\s+(.+)$/i);
+    if (!match) continue;
+    for (const token of match[1].trim().split(/\s+/)) {
+      const uri = token.replace(/^["']|["']$/g, '').trim();
+      if (uri && !/^(data:|blob:)/i.test(uri) && !uris.includes(uri)) uris.push(uri);
+    }
+  }
+  return uris;
+}
+
+function externalUrisFromMtl(text: string): string[] {
+  const uris: string[] = [];
+  const mapKeys = new Set([
+    'map_kd', 'map_ka', 'map_ks', 'map_ns', 'map_d', 'map_bump', 'bump', 'disp', 'refl',
+  ]);
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.trim().match(/^([a-z0-9_]+)\s+(.+)$/i);
+    if (!match || !mapKeys.has(match[1].toLowerCase())) continue;
+    const tokens = match[2].trim().split(/\s+/);
+    let index = 0;
+    while (index < tokens.length) {
+      const token = tokens[index];
+      if (token.startsWith('-') || /^[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?$/.test(token)) {
+        index += 1;
+        continue;
+      }
+      break;
+    }
+    const uri = (tokens[index] ?? '').replace(/^["']|["']$/g, '').trim();
+    if (uri && !/^(data:|blob:)/i.test(uri) && !uris.includes(uri)) uris.push(uri);
+  }
+  return uris;
+}
+
+export function collectExternalUris(kind: ModelKind | 'mtl', data: string | ArrayBuffer): string[] {
   try {
     if (kind === 'gltf-inline') return externalUrisFromJson(gltfJsonFromText(String(data)));
     if (kind === 'gltf') {
@@ -96,6 +151,8 @@ export function collectExternalUris(kind: ModelKind, data: string | ArrayBuffer)
       return externalUrisFromJson(gltfJsonFromText(text));
     }
     if (kind === 'glb') return externalUrisFromJson(glbJson(data as ArrayBuffer));
+    if (kind === 'obj') return externalUrisFromObj(decodeText(data));
+    if (kind === 'mtl') return externalUrisFromMtl(decodeText(data));
   } catch {
     return [];
   }
@@ -151,31 +208,47 @@ function buildExternalUrlMaps(external: ExternalResourceData[]): {
   return { exact, base, created };
 }
 
-function makeManager(external: ExternalResourceData[]): { manager: THREE.LoadingManager; revoke: () => void } {
+export function collectMtlTextureUris(text: string): string[] {
+  return externalUrisFromMtl(text);
+}
+
+function makeManager(
+  external: ExternalResourceData[],
+  options: { warnOnMissing?: boolean; warnings?: string[] } = {},
+): { manager: THREE.LoadingManager; revoke: () => void; resolveUrl: (uri: string) => string | null } {
   const manager = new THREE.LoadingManager();
   const { exact, base, created } = buildExternalUrlMaps(external);
-  manager.setURLModifier((url) => {
-    if (/^(data:|blob:)/i.test(url)) return url;
-    for (const key of keysForUri(url)) {
+  const lookup = (rawUri: string): string | null => {
+    for (const key of keysForUri(rawUri)) {
       const found = exact.get(key);
       if (found) return found;
     }
-    const baseKey = basename(url.replace(/\\/g, '/').replace(/[?#].*$/, ''));
-    const baseFound = base.get(baseKey);
-    if (baseFound) return baseFound;
+    const baseKey = basename(rawUri.replace(/\\/g, '/').replace(/[?#].*$/, ''));
+    return base.get(baseKey) ?? null;
+  };
+  manager.setURLModifier((url) => {
+    if (/^(data:|blob:)/i.test(url)) return url;
+    const found = lookup(url);
+    if (found) return found;
+    if (options.warnOnMissing) {
+      options.warnings?.push(`Missing external file "${url}". Attach it to Joplin as a resource to display it.`);
+      return url;
+    }
     throw new Error(`Missing external resource "${url}". Attach the .bin or texture file to Joplin as a resource, or embed it in the model.`);
   });
   return {
     manager,
+    resolveUrl: lookup,
     revoke: () => {
       for (const url of created) URL.revokeObjectURL(url);
     },
   };
 }
 
-function countGeometry(root: THREE.Object3D): { meshCount: number; triangleCount: number } {
+function countGeometry(root: THREE.Object3D): { meshCount: number; triangleCount: number; pointCount: number } {
   let meshCount = 0;
   let triangleCount = 0;
+  let pointCount = 0;
   root.traverse((object) => {
     const mesh = object as THREE.Mesh;
     if (!(mesh as any).isMesh) return;
@@ -188,7 +261,12 @@ function countGeometry(root: THREE.Object3D): { meshCount: number; triangleCount
     const instances = (mesh as any).isInstancedMesh ? Math.max(1, Number((mesh as THREE.InstancedMesh).count)) : 1;
     triangleCount += Math.floor(count / 3) * instances;
   });
-  return { meshCount, triangleCount };
+  root.traverse((object) => {
+    const points = object as THREE.Points;
+    if (!(points as any).isPoints) return;
+    pointCount += points.geometry?.getAttribute('position')?.count ?? 0;
+  });
+  return { meshCount, triangleCount, pointCount };
 }
 
 function finishModel(
@@ -206,7 +284,9 @@ function finishModel(
   if (!Number.isFinite(radius) || radius <= 0) throw new Error('The model geometry has no measurable size.');
   const size = box.getSize(new THREE.Vector3());
   const counts = countGeometry(root);
-  if (counts.triangleCount === 0) throw new Error('The model contains no triangles.');
+  if (counts.triangleCount === 0 && counts.pointCount === 0) {
+    throw new Error('The model contains no triangles or points.');
+  }
   return { kind, root, animations, cameras, size, radius, ...counts, warnings };
 }
 
@@ -257,6 +337,153 @@ function safeStlColor(value: string): string {
   return /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(value.trim()) ? value.trim() : '#4f7cff';
 }
 
+function waitForPendingLoads(manager: THREE.LoadingManager, timeoutMs = 8000): Promise<void> {
+  return new Promise((resolve) => {
+    let pending = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      manager.itemStart = prevStart;
+      manager.itemEnd = prevEnd;
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    const prevStart = manager.itemStart.bind(manager);
+    const prevEnd = manager.itemEnd.bind(manager);
+    manager.itemStart = (url) => {
+      pending += 1;
+      prevStart(url);
+    };
+    manager.itemEnd = (url) => {
+      pending = Math.max(0, pending - 1);
+      prevEnd(url);
+      if (pending === 0) finish();
+    };
+    queueMicrotask(() => {
+      if (pending === 0) finish();
+    });
+  });
+}
+
+async function parseObj(
+  text: string,
+  external: ExternalResourceData[],
+  defaultColor: string,
+  warnings: string[],
+): Promise<ParsedModel> {
+  const { manager, revoke, resolveUrl } = makeManager(external, { warnOnMissing: true, warnings });
+  try {
+    const mtlRefs = externalUrisFromObj(text);
+    const loader = new OBJLoader(manager);
+    let hasMaterials = false;
+
+    if (mtlRefs.length > 0) {
+      const mtlUrl = mtlRefs.map((uri) => resolveUrl(uri)).find((url) => url !== null);
+      if (mtlUrl) {
+        const mtlLoader = new MTLLoader(manager);
+        // Without an explicit resource path, MTLLoader derives a base from the
+        // MTL Blob URL (e.g. "blob:http://origin/"), which breaks relative
+        // texture references. A neutral base lets the manager resolve them.
+        mtlLoader.setResourcePath('./');
+        const materials = await mtlLoader.loadAsync(mtlUrl);
+        const wait = waitForPendingLoads(manager);
+        materials.preload();
+        loader.setMaterials(materials);
+        hasMaterials = true;
+        await wait;
+      } else {
+        warnings.push(`Missing material file "${mtlRefs[0]}". Attach the .mtl file as a Joplin resource to see its materials.`);
+      }
+    }
+
+    let root: THREE.Group;
+    try {
+      root = loader.parse(text);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`The OBJ file could not be read: ${message}`);
+    }
+    root.name = 'tdc-model-root';
+    if (!hasMaterials) {
+      const fallback = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(safeStlColor(defaultColor)),
+        metalness: 0.08,
+        roughness: 0.55,
+      });
+      root.traverse((object) => {
+        if ((object as THREE.Mesh).isMesh) (object as THREE.Mesh).material = fallback;
+      });
+    }
+    return finishModel('obj', root, [], [], warnings);
+  } finally {
+    revoke();
+  }
+}
+
+function parsePly(buffer: ArrayBuffer, defaultColor: string): ParsedModel {
+  let geometry: THREE.BufferGeometry;
+  try {
+    geometry = new PLYLoader().parse(buffer);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`The PLY file could not be read: ${message}`);
+  }
+  const position = geometry.getAttribute('position');
+  if (!position || position.count === 0) throw new Error('The PLY file contains no vertices.');
+  const hasFaces = !!geometry.index && geometry.index.count >= 3;
+  if (!geometry.getAttribute('normal')) geometry.computeVertexNormals();
+  const vertexColors = !!geometry.getAttribute('color');
+  const root = new THREE.Group();
+  root.name = 'tdc-model-root';
+
+  if (hasFaces) {
+    const material = new THREE.MeshStandardMaterial({
+      color: vertexColors ? 0xffffff : new THREE.Color(safeStlColor(defaultColor)),
+      vertexColors,
+      metalness: 0.05,
+      roughness: 0.58,
+      side: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = 'PLY mesh';
+    root.add(mesh);
+  } else {
+    let maxAbs = 1;
+    for (let i = 0; i < position.count; i += 1) {
+      maxAbs = Math.max(maxAbs, Math.abs(position.getX(i)), Math.abs(position.getY(i)), Math.abs(position.getZ(i)));
+    }
+    const material = new THREE.PointsMaterial({
+      color: vertexColors ? 0xffffff : new THREE.Color(safeStlColor(defaultColor)),
+      vertexColors,
+      size: Math.max(maxAbs * 0.012, 0.002),
+      sizeAttenuation: true,
+    });
+    const points = new THREE.Points(geometry, material);
+    points.name = 'PLY point cloud';
+    root.add(points);
+  }
+  return finishModel('ply', root, [], [], []);
+}
+
+function parse3mf(buffer: ArrayBuffer, external: ExternalResourceData[], warnings: string[]): ParsedModel {
+  const { manager, revoke } = makeManager(external, { warnOnMissing: true, warnings });
+  try {
+    let group: THREE.Group;
+    try {
+      group = new ThreeMFLoader(manager).parse(buffer);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`The 3MF file could not be read: ${message}`);
+    }
+    group.name = 'tdc-model-root';
+    return finishModel('3mf', group, [], [], warnings);
+  } finally {
+    revoke();
+  }
+}
+
 function parseStl(buffer: ArrayBuffer, stlColor: string): ParsedModel {
   const loader = new STLLoader();
   let geometry: THREE.BufferGeometry;
@@ -294,7 +521,10 @@ export async function parseModelFile(
   const kind = resolveModelKind(file.extension, file.buffer);
   if (kind === 'stl') return parseStl(file.buffer, stlColor);
   if (kind === 'glb') return parseGltf('glb', file.buffer, external);
-  return parseGltf('gltf', decodeUtf8(file.buffer), external);
+  if (kind === 'gltf') return parseGltf('gltf', decodeUtf8(file.buffer), external);
+  if (kind === 'obj') return parseObj(decodeUtf8(file.buffer), external, stlColor, []);
+  if (kind === 'ply') return parsePly(file.buffer, stlColor);
+  return parse3mf(file.buffer, external, []);
 }
 
 export async function parseInlineGltf(

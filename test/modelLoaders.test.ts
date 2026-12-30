@@ -3,6 +3,7 @@ import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   collectExternalUris,
+  collectMtlTextureUris,
   isLikelyBinaryStl,
   parseInlineGltf,
   parseModelFile,
@@ -35,6 +36,27 @@ describe('modelLoaders (three.js parsing layer)', () => {
           this.loaded = Number(init.loaded ?? 0);
           this.total = Number(init.total ?? 0);
         }
+      };
+    }
+    if (typeof (globalThis as any).DOMParser === 'undefined' || typeof (globalThis as any).document === 'undefined') {
+      const { JSDOM } = require('jsdom');
+      const dom = new JSDOM('<!doctype html><html><body></body></html>');
+      (globalThis as any).DOMParser = dom.window.DOMParser;
+      (globalThis as any).document = dom.window.document;
+      const createElementNS = dom.window.document.createElementNS.bind(dom.window.document);
+      dom.window.document.createElementNS = (namespace: string, tagName: string) => {
+        const element = createElementNS(namespace, tagName);
+        if (tagName.toLowerCase() === 'img') {
+          let srcValue = '';
+          Object.defineProperty(element, 'src', {
+            get: () => srcValue,
+            set: (value: string) => {
+              srcValue = value;
+              if (value) queueMicrotask(() => element.dispatchEvent(new dom.window.Event('load')));
+            },
+          });
+        }
+        return element;
       };
     }
   });
@@ -103,6 +125,51 @@ describe('modelLoaders (three.js parsing layer)', () => {
     const text = await fs.readFile(path.join(fixtures, 'cube.gltf'), 'utf8');
     const buffer = new TextEncoder().encode(text).buffer;
     expect(collectExternalUris('gltf', buffer).sort()).toEqual(['checker.png', 'cube.bin']);
+  });
+
+  it('extracts OBJ mtllib and MTL texture references', async () => {
+    const obj = await fs.readFile(path.join(fixtures, 'painted.obj'), 'utf8');
+    const mtl = await fs.readFile(path.join(fixtures, 'painted.mtl'), 'utf8');
+    expect(collectExternalUris('obj', obj)).toEqual(['painted.mtl']);
+    expect(collectExternalUris('mtl', mtl)).toEqual(['checker.png']);
+    expect(collectMtlTextureUris('newmtl A\nmap_Kd -o 0 0 0 tex.png\n')).toEqual(['tex.png']);
+  });
+
+  it('parses OBJ with external MTL and texture', async () => {
+    const file = await readFixture('painted.obj');
+    expect(resolveModelKind('obj', file.buffer)).toBe('obj');
+    const mtl = await readFixture('painted.mtl');
+    const texture = await readFixture('checker.png');
+    const parsed = await parseModelFile(file, [
+      { uri: 'painted.mtl', bytes: mtl.buffer, mime: 'text/plain', name: 'painted.mtl' },
+      { uri: 'checker.png', bytes: texture.buffer, mime: 'image/png', name: 'checker.png' },
+    ], '#4f7cff');
+    expect(parsed.kind).toBe('obj');
+    expect(parsed.triangleCount).toBe(12);
+    expect(parsed.meshCount).toBeGreaterThan(0);
+  });
+
+  it('parses ASCII PLY, binary PLY and PLY point clouds', async () => {
+    for (const name of ['colored.ply', 'binary.ply']) {
+      const file = await readFixture(name);
+      expect(resolveModelKind('ply', file.buffer)).toBe('ply');
+      const parsed = await parseModelFile(file, [], '#4f7cff');
+      expect(parsed.kind).toBe('ply');
+      expect(parsed.triangleCount).toBe(4);
+    }
+    const cloud = await readFixture('cloud.ply');
+    const parsedCloud = await parseModelFile(cloud, [], '#4f7cff');
+    expect(parsedCloud.pointCount).toBe(64);
+    expect(parsedCloud.triangleCount).toBe(0);
+  });
+
+  it('parses 3MF ZIP packages', async () => {
+    const file = await readFixture('pyramid.3mf');
+    expect(resolveModelKind('3mf', file.buffer)).toBe('3mf');
+    expect(resolveModelKind('', file.buffer)).toBe('3mf');
+    const parsed = await parseModelFile(file, [], '#4f7cff');
+    expect(parsed.kind).toBe('3mf');
+    expect(parsed.triangleCount).toBe(4);
   });
 
   it('reports Draco compression and unsupported glTF versions clearly', async () => {

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
+import { zipSync, strToU8 } from 'three/examples/jsm/libs/fflate.module.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(root, 'test', 'fixtures');
@@ -297,6 +298,123 @@ await fs.writeFile(path.join(outDir, 'gem.stl'), makeAsciiStl(gemGeometry, 'gem'
 
 const ringGeometry = new THREE.TorusGeometry(1.05, 0.34, 20, 56);
 await fs.writeFile(path.join(outDir, 'ring.stl'), makeBinaryStl(ringGeometry));
+
+// OBJ + MTL + texture (relative references resolved through Joplin attachment titles)
+const boxGeometry = new THREE.BoxGeometry(1.3, 1.3, 1.3);
+const objPos = boxGeometry.getAttribute('position');
+const objUv = boxGeometry.getAttribute('uv');
+const objNorm = boxGeometry.getAttribute('normal');
+const objLines = ['# 3D Codeblocks OBJ fixture', 'mtllib painted.mtl', 'o PaintedBox', 'usemtl Painted'];
+const objVert = (v) => `${v.x.toFixed(6)} ${v.y.toFixed(6)} ${v.z.toFixed(6)}`;
+for (let i = 0; i < objPos.count; i += 1) {
+  objLines.push(`v ${objVert(new THREE.Vector3().fromBufferAttribute(objPos, i))}`);
+}
+for (let i = 0; i < objUv.count; i += 1) {
+  objLines.push(`vt ${objUv.getX(i).toFixed(6)} ${objUv.getY(i).toFixed(6)}`);
+}
+for (let i = 0; i < objNorm.count; i += 1) {
+  objLines.push(`vn ${objVert(new THREE.Vector3().fromBufferAttribute(objNorm, i))}`);
+}
+for (let i = 0; i < boxGeometry.index.count; i += 3) {
+  const face = [0, 1, 2].map((offset) => {
+    const index = boxGeometry.index.getX(i + offset) + 1;
+    return `${index}/${index}/${index}`;
+  }).join(' ');
+  objLines.push(`f ${face}`);
+}
+await fs.writeFile(path.join(outDir, 'painted.obj'), `${objLines.join('\n')}\n`);
+await fs.writeFile(path.join(outDir, 'painted.mtl'), [
+  '# 3D Codeblocks MTL fixture',
+  'newmtl Painted',
+  'Ka 0.2 0.2 0.2',
+  'Kd 1.0 1.0 1.0',
+  'Ks 0.3 0.3 0.3',
+  'Ns 40.0',
+  'map_Kd checker.png',
+  '',
+].join('\n'));
+
+// ASCII PLY with faces and vertex colours
+const plyGeo = new THREE.TetrahedronGeometry(1.2, 0).toNonIndexed();
+const plyPos = plyGeo.getAttribute('position');
+const plyLines = [
+  'ply',
+  'format ascii 1.0',
+  'comment 3D Codeblocks ASCII PLY fixture',
+  `element vertex ${plyPos.count}`,
+  'property float x',
+  'property float y',
+  'property float z',
+  'property uchar red',
+  'property uchar green',
+  'property uchar blue',
+  `element face ${plyPos.count / 3}`,
+  'property list uchar int vertex_indices',
+  'end_header',
+];
+const plyColors = [[80, 160, 240], [240, 130, 90], [90, 210, 160], [240, 200, 90]];
+for (let i = 0; i < plyPos.count; i += 1) {
+  const c = plyColors[Math.floor(i / 3) % plyColors.length];
+  plyLines.push(`${plyPos.getX(i).toFixed(6)} ${plyPos.getY(i).toFixed(6)} ${plyPos.getZ(i).toFixed(6)} ${c[0]} ${c[1]} ${c[2]}`);
+}
+for (let i = 0; i < plyPos.count; i += 3) plyLines.push(`3 ${i} ${i + 1} ${i + 2}`);
+await fs.writeFile(path.join(outDir, 'colored.ply'), `${plyLines.join('\n')}\n`);
+
+// Binary little-endian PLY
+const header = `ply\nformat binary_little_endian 1.0\ncomment 3D Codeblocks binary PLY fixture\nelement vertex ${plyPos.count}\nproperty float x\nproperty float y\nproperty float z\nelement face ${plyPos.count / 3}\nproperty list uchar int vertex_indices\nend_header\n`;
+const headerBytes = Buffer.from(header, 'ascii');
+const vertexBytes = Buffer.alloc(plyPos.count * 12);
+for (let i = 0; i < plyPos.count; i += 1) {
+  vertexBytes.writeFloatLE(plyPos.getX(i), i * 12);
+  vertexBytes.writeFloatLE(plyPos.getY(i), i * 12 + 4);
+  vertexBytes.writeFloatLE(plyPos.getZ(i), i * 12 + 8);
+}
+const faceBytes = Buffer.alloc((plyPos.count / 3) * 13);
+for (let f = 0; f < plyPos.count / 3; f += 1) {
+  const o = f * 13;
+  faceBytes.writeUInt8(3, o);
+  for (let k = 0; k < 3; k += 1) faceBytes.writeInt32LE(f * 3 + k, o + 1 + k * 4);
+}
+await fs.writeFile(path.join(outDir, 'binary.ply'), Buffer.concat([headerBytes, vertexBytes, faceBytes]));
+
+// PLY point cloud (no faces)
+const cloudLines = ['ply', 'format ascii 1.0', 'comment 3D Codeblocks point cloud fixture', 'element vertex 64', 'property float x', 'property float y', 'property float z', 'end_header'];
+for (let i = 0; i < 64; i += 1) {
+  const a = i * 0.4;
+  cloudLines.push(`${(Math.cos(a) * 1.1).toFixed(6)} ${((i / 63) * 2 - 1).toFixed(6)} ${(Math.sin(a) * 1.1).toFixed(6)}`);
+}
+await fs.writeFile(path.join(outDir, 'cloud.ply'), `${cloudLines.join('\n')}\n`);
+
+// 3MF (ZIP package with core model XML)
+const vertices = [];
+const vAttr = plyGeo.getAttribute('position');
+for (let i = 0; i < vAttr.count; i += 1) {
+  vertices.push(`<vertex x="${vAttr.getX(i).toFixed(6)}" y="${vAttr.getY(i).toFixed(6)}" z="${vAttr.getZ(i).toFixed(6)}"/>`);
+}
+const triangles = [];
+for (let i = 0; i < vAttr.count; i += 3) {
+  triangles.push(`<triangle v1="${i}" v2="${i + 1}" v3="${i + 2}"/>`);
+}
+const modelXml = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model"><mesh><vertices>${vertices.join('')}</vertices><triangles>${triangles.join('')}</triangles></mesh></object></resources>
+  <build><item objectid="1"/></build>
+</model>`;
+const contentTypes = `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+</Types>`;
+const rels = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>`;
+const threeMfZip = zipSync({
+  '[Content_Types].xml': strToU8(contentTypes),
+  '_rels/.rels': strToU8(rels),
+  '3D/3dmodel.model': strToU8(modelXml),
+});
+await fs.writeFile(path.join(outDir, 'pyramid.3mf'), threeMfZip);
 
 const sizes = [];
 for (const name of await fs.readdir(outDir)) {
