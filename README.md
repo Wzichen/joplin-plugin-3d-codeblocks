@@ -4,6 +4,8 @@ View and embed **GLB, glTF and STL** 3D models inline in your Joplin notes using
 
 Models live in your notes as Joplin resources and sync with them. Orbit, zoom, pan, toggle wireframe or ground grid, switch camera presets, and play glTF/GLB animations without leaving the note.
 
+![3D Codeblocks for Joplin — GLB, glTF and STL models rendered inline](https://raw.githubusercontent.com/Wzichen/joplin-plugin-3d-codeblocks/main/docs/demo.png)
+
 **Platform:** Desktop (Joplin 3.0+). Requires WebGL support in Joplin's renderer.
 
 ## Features
